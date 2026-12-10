@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import themed_dialogs
 from .audio_order_dialog import AudioOrderDialog
 from .audio_recorder import AudioRecorder
 from .freeze_watchdog import FreezeWatchdog
@@ -48,8 +49,10 @@ from .quest_extractor import QuestProposalDialog, start_quest_extraction
 from .snow_particles import AuroraShimmerOverlay, SnowParticleOverlay
 from .summarizer import start_summarization
 from .transcriber import (
+    ANALYSIS_MAX_MINUTES,
     is_transcript_file,
     start_live_transcription,
+    start_speaker_analysis,
     start_transcription,
 )
 from .utils import (
@@ -59,6 +62,7 @@ from .utils import (
     format_file_size,
     sessions_dir,
 )
+from .voice_dialogs import SpeakerNamingDialog, VoiceCalibrationDialog
 
 log = logging.getLogger("dndlogger.session")
 
@@ -318,6 +322,8 @@ class SessionTab(QWidget):
         self._summary_worker = None
         self._quest_thread = None
         self._quest_worker = None
+        self._analysis_thread = None
+        self._analysis_worker = None
         # (thread, worker) pairs kept alive until QThread.finished fires
         self._active_threads = []
         self._current_wav_path = None
@@ -494,6 +500,9 @@ class SessionTab(QWidget):
         self._act_save_audio.setEnabled(False)
         self._act_resummarize = self._more_menu.addAction(tr("session.menu.resummarize_past"))
         self._more_menu.addSeparator()
+        self._act_calibrate = self._more_menu.addAction(tr("voices.menu.calibrate"))
+        self._act_identify = self._more_menu.addAction(tr("voices.menu.identify"))
+        self._more_menu.addSeparator()
         self._act_copy = self._more_menu.addAction(tr("session.menu.copy_summary"))
         self._act_copy.setEnabled(False)
 
@@ -538,6 +547,8 @@ class SessionTab(QWidget):
         self._act_import.triggered.connect(self._import_audio)
         self._act_save_audio.triggered.connect(self._save_audio)
         self._act_resummarize.triggered.connect(self._show_resummarize_dialog)
+        self._act_calibrate.triggered.connect(self._show_voice_calibration)
+        self._act_identify.triggered.connect(self._start_speaker_identification)
         self._act_copy.triggered.connect(self._copy_summary)
 
         self._recorder.recording_started.connect(self._on_recording_started)
@@ -1411,6 +1422,81 @@ class SessionTab(QWidget):
         self._update_action_button()
         self._start_summarization()
 
+    # --- Voice profiles ---
+
+    def _show_voice_calibration(self):
+        """Open the dialog where each player records a reference clip of their voice."""
+        if self._recorder.is_recording:
+            self.status_label.setText(tr("voices.busy_recording"))
+            self.status_label.setStyleSheet("color: #ff6b6b;")
+            return
+        VoiceCalibrationDialog(self._config, self).exec()
+
+    def _session_audio_path(self) -> str | None:
+        """Return the current session's first audio file, or None if there is none."""
+        for path in self._audio_paths:
+            if os.path.exists(path) and not is_transcript_file(path):
+                return path
+        wav_path = self._current_wav_path or self._recorder.wav_path
+        if wav_path and os.path.exists(wav_path):
+            return wav_path
+        return None
+
+    def _start_speaker_identification(self):
+        """Find the voices in the session recording, then let the user name them."""
+        if self._recorder.is_recording:
+            self.status_label.setText(tr("voices.busy_recording"))
+            self.status_label.setStyleSheet("color: #ff6b6b;")
+            return
+        if self._analysis_thread is not None:
+            return  # an analysis is already running
+        audio_path = self._session_audio_path()
+        if not audio_path:
+            self.status_label.setText(tr("voices.identify.no_audio"))
+            self.status_label.setStyleSheet("color: #ff6b6b;")
+            return
+
+        self._act_identify.setEnabled(False)
+        self.status_label.setText(tr("voices.identify.analyzing", minutes=ANALYSIS_MAX_MINUTES))
+        self.status_label.setStyleSheet("color: #d4af37;")
+        self._analysis_thread, self._analysis_worker = start_speaker_analysis(audio_path, self._config)
+        self._analysis_worker.completed.connect(self._on_speaker_analysis_done)
+        self._analysis_worker.error.connect(self._on_speaker_analysis_error)
+        self._track_thread(self._analysis_thread, self._analysis_worker)
+        self._analysis_thread.start()
+
+    def _end_speaker_analysis(self):
+        self._analysis_thread = None
+        self._analysis_worker = None
+        self._act_identify.setEnabled(True)
+
+    def _on_speaker_analysis_error(self, msg: str):
+        self._end_speaker_analysis()
+        self.status_label.setText(msg)
+        self.status_label.setStyleSheet("color: #ff6b6b;")
+
+    def _on_speaker_analysis_done(self, analysis):
+        """Show the naming dialog, then offer to re-transcribe with the new names."""
+        self._end_speaker_analysis()
+        if not analysis.segments:
+            self.status_label.setText(tr("voices.identify.none_found"))
+            self.status_label.setStyleSheet("color: #ff6b6b;")
+            return
+        self.status_label.setText(tr("voices.identify.ready"))
+        self.status_label.setStyleSheet("color: #7ec8e3;")
+
+        dlg = SpeakerNamingDialog(analysis, self._config, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.saved_names:
+            return
+        self.status_label.setText(tr("voices.identify.saved", names=", ".join(dlg.saved_names)))
+        self.status_label.setStyleSheet("color: #7ec83a;")
+
+        if not self._config.get("diarize", False):
+            themed_dialogs.information(self, tr("voices.identify.title"), tr("voices.identify.diarize_off"))
+            return
+        if themed_dialogs.question(self, tr("voices.identify.title"), tr("voices.identify.retranscribe")):
+            self._start_transcription()
+
     def _on_error(self, msg: str):
         self.status_label.setText(msg)
         self.status_label.setStyleSheet("color: #ff6b6b;")
@@ -1460,6 +1546,9 @@ class SessionTab(QWidget):
         if self._quest_thread and self._quest_thread.isRunning():
             self._quest_thread.quit()
             self._quest_thread.wait(2000)
+        if self._analysis_thread and self._analysis_thread.isRunning():
+            self._analysis_thread.quit()
+            self._analysis_thread.wait(2000)
 
     def _cleanup_flac_files(self):
         """Remove temporary FLAC files from the current session directory."""
@@ -1517,6 +1606,8 @@ class SessionTab(QWidget):
         self._act_import.setText(tr("session.menu.import_audio"))
         self._act_save_audio.setText(tr("session.menu.save_audio"))
         self._act_resummarize.setText(tr("session.menu.resummarize_past"))
+        self._act_calibrate.setText(tr("voices.menu.calibrate"))
+        self._act_identify.setText(tr("voices.menu.identify"))
         self._act_copy.setText(tr("session.menu.copy_summary"))
 
     def update_config(self, config: dict):

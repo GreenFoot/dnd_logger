@@ -43,6 +43,8 @@ There are no tests in this project.
 - Summarization: Mistral chat with epic fantasy style. Two-stage condensation if transcript >28k chars
 - Summary backend is pluggable (`summary_provider` config key): Mistral chat API, or a locally installed Claude CLI via `src/claude_cli.py` (`claude --print`, model picked in Settings > AI). Falls back to Mistral when the CLI is missing. Transcription always uses Mistral.
 
+**Voice profiles (`src/voice_profiles.py`, `src/voice_dialogs.py`):** With `diarize` on, a calibration track built from the campaign's voice clips (`campaigns/<name>/voices/`, not synced) is prepended to each uploaded chunk; the speaker ids the API gives to that part are mapped to player names, then the calibration segments are dropped. Clips come from the "Voice calibration" dialog (players read a text) or "Identify speakers" (named from a diarized recording).
+
 **Quest extraction (`src/quest_extractor.py`):** AI extracts quests from summaries, shows inline diff preview before applying to quest log.
 
 **Rich text editors (`src/rich_editor.py`, `src/quest_log.py`, `src/journal.py`):** `RichEditor` is the shared base class with toolbar, search (Ctrl+F), and section folding. `QuestLogWidget` and `JournalWidget` extend it with auto-save (2s debounce) and HTML persistence.

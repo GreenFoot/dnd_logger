@@ -8,6 +8,7 @@ Available in 7 languages (English, French, German, Spanish, Italian, Dutch, Port
 
 - **Audio recording** of game sessions with pause/resume (WAV, converted to FLAC for transcription)
 - **AI transcription** via Mistral Voxtral with D&D-specific context bias and speaker diarization
+- **Voice profiles** -- players record their voice once (or are named from a past recording), and transcripts show `[Marc]: ...` instead of `[speaker_1]: ...`
 - **AI summarization** in epic fantasy style, with context chaining for long sessions
 - **AI quest extraction** from session summaries with inline diff preview for review
 - **Embedded D&D Beyond browser** with persistent login (cookies saved across sessions)
@@ -33,6 +34,8 @@ dnd_logger/
 │   ├── app.py                 # QMainWindow -- splitter layout, menus, sync engine init
 │   ├── audio_recorder.py      # sounddevice InputStream -> queue -> writer thread -> WAV
 │   ├── transcriber.py         # Audio chunking (FLAC) + Mistral Voxtral API pipeline
+│   ├── voice_profiles.py      # Per-campaign voice clips, calibration track, speaker id -> name mapping
+│   ├── voice_dialogs.py       # Voice calibration and "identify speakers" dialogs
 │   ├── summarizer.py          # Mistral chat summarization (epic fantasy style)
 │   ├── session_tab.py         # Record -> transcribe -> summarize UI tab
 │   ├── quest_log.py           # Rich text quest log with auto-save
@@ -144,6 +147,7 @@ dnd_logger/
 │   │   ├── journal.html         # Journal content (auto-saved, synced via Drive)
 │   │   ├── shared_config.json   # Shared settings (synced via Drive)
 │   │   ├── drive_sync_state.json # Sync state tracking
+│   │   ├── voices/              # Voice profiles: profiles.json + one WAV per player (local, not synced)
 │   │   └── sessions/
 │   │       └── session_YYYYMMDD_HHMMSS/
 │   │           ├── recording.wav       # Raw audio recording
@@ -260,6 +264,16 @@ The release workflow builds the `.dmg` on a macOS runner alongside the Windows i
 5. **Summarization:** The transcript is sent to Mistral chat for summarization in epic fantasy style (language matches the app setting). Transcripts exceeding 28k characters use two-stage summarization with context chaining
 6. **Quest extraction:** Quests mentioned in the summary can be extracted and added to the quest log
 
+### Speaker names (voice profiles)
+
+Mistral diarization only returns anonymous ids (`speaker_1`, `speaker_2`...), numbered by order of first appearance and reset for every uploaded chunk. When speaker labels are on (Settings > Advanced) and the campaign has voice profiles, a short calibration track -- about 6 seconds of each player's clip, separated by silence -- is prepended to every chunk, both live and batch. The ids the API assigns to the calibration part are matched to the players who recorded it, the calibration segments are removed, and the remaining ids are replaced with names. Since the calibration always comes first, names stay consistent across chunks. An id that overlaps two players (similar voices) is left as `speaker_N` rather than risk a wrong name.
+
+Profiles are created from the Session tab's overflow menu:
+- **Voice calibration...** -- each player reads a short text into the session microphone.
+- **Identify speakers...** -- diarizes the first 30 minutes of the current recording, lets you listen to each voice and name it, saves clips cut from the recording itself, then offers to re-transcribe with names.
+
+Clips stay on the local machine: they depend on the microphone and room, and they are recordings of other people's voices.
+
 ## Configuration
 
 Settings are split across two files:
@@ -281,10 +295,10 @@ Settings are split across two files:
 | Key | Default | Description |
 |-----|---------|-------------|
 | `chunk_duration_minutes` | `60` | Max chunk duration before splitting |
-| `transcription_model` | `"voxtral-mini-latest"` | Mistral transcription model |
+| `transcription_model` | `"voxtral-mini-transcribe-3"` | Mistral transcription model |
 | `summary_model` | `"mistral-large-latest"` | Mistral summarization model |
 | `language` | `"en"` | UI and AI prompt language (en/fr/de/es/it/nl/pt) |
-| `diarize` | `false` | Enable speaker diarization |
+| `diarize` | `false` | Enable speaker diarization (names are used when the campaign has voice profiles) |
 | `context_bias` | *(D&D terms)* | Terms to bias transcription toward |
 
 > On first run, shared keys are automatically migrated from `config.json` to `shared_config.json`. If `shared_config.json` is missing, all settings are read from `config.json` as a fallback.

@@ -11,6 +11,13 @@ from PySide6.QtCore import QObject, QThread, Signal
 
 from .i18n import tr
 from .mistral_compat import mistral_class
+from .voice_profiles import (
+    build_calibration,
+    is_calibration_segment,
+    load_audio_mono,
+    map_speakers,
+    prepend_calibration,
+)
 
 log = logging.getLogger("dndlogger.transcriber")
 
@@ -94,8 +101,22 @@ def _strip_stt_artifacts(text: str, min_repeats: int = 5, min_words: int = 2, ma
     return text
 
 
-def _transcribe_file(client, chunk_path: str, config: dict, retries: int = 3) -> str:
-    """Transcribe a single audio file using Mistral Voxtral API with retry logic."""
+def _request_transcription(client, upload_path: str, config: dict, diarize: bool, retries: int = 3):
+    """Send one audio file to the Mistral Voxtral API, retrying on rate limits.
+
+    Args:
+        client: Mistral client.
+        upload_path: Audio file to upload.
+        config: Campaign configuration dict.
+        diarize: Ask for speaker ids and segment timestamps.
+        retries: Attempts before giving up.
+
+    Returns:
+        The API response.
+
+    Raises:
+        RuntimeError: If the API key is rejected.
+    """
     _BIAS_VALID = re.compile(r"^[a-zA-Z0-9_-]+$")  # pylint: disable=invalid-name
     raw_bias = config.get("context_bias", [])
     context_bias = []
@@ -104,37 +125,21 @@ def _transcribe_file(client, chunk_path: str, config: dict, retries: int = 3) ->
         if entry and _BIAS_VALID.match(entry):
             context_bias.append(entry)
     language = config.get("language", "fr")
-
-    model = config.get("transcription_model", "voxtral-mini-latest")
-    diarize = config.get("diarize", False)
+    model = config.get("transcription_model", "voxtral-mini-transcribe-3")
 
     for attempt in range(retries):
         try:
-            with open(chunk_path, "rb") as f:
+            with open(upload_path, "rb") as f:
                 kwargs = dict(
                     model=model,
-                    file={"file_name": os.path.basename(chunk_path), "content": f},
+                    file={"file_name": os.path.basename(upload_path), "content": f},
                     language=language,
                     context_bias=context_bias or None,
                     diarize=diarize,
                 )
                 if diarize:
                     kwargs["timestamp_granularities"] = ["segment"]
-                result = client.audio.transcriptions.complete(**kwargs)
-
-            if diarize and hasattr(result, "segments") and result.segments:
-                parts = []
-                for seg in result.segments:
-                    speaker = getattr(seg, "speaker", None)
-                    text = getattr(seg, "text", str(seg))
-                    if speaker is not None:
-                        parts.append(f"[{speaker}]: {text}")
-                    else:
-                        parts.append(text)
-                return "\n".join(parts)
-
-            return result.text if hasattr(result, "text") else str(result)
-
+                return client.audio.transcriptions.complete(**kwargs)
         except Exception as e:
             err_str = str(e)
             if "401" in err_str:
@@ -145,7 +150,105 @@ def _transcribe_file(client, chunk_path: str, config: dict, retries: int = 3) ->
                 continue
             if attempt == retries - 1:
                 raise
-    return ""
+    return None
+
+
+def _segments_of(result) -> list[dict]:
+    """Return the response's diarized segments as plain dicts (empty if there are none)."""
+    segments = []
+    for seg in getattr(result, "segments", None) or []:
+        speaker = getattr(seg, "speaker_id", None) or getattr(seg, "speaker", None)
+        segments.append(
+            {
+                "start": float(getattr(seg, "start", 0.0) or 0.0),
+                "end": float(getattr(seg, "end", 0.0) or 0.0),
+                "speaker": speaker if isinstance(speaker, str) else None,
+                "text": getattr(seg, "text", str(seg)),
+            }
+        )
+    return segments
+
+
+def format_segments(segments: list[dict], names: dict[str, str] | None = None) -> str:
+    """Render diarized segments as ``[speaker]: text`` lines.
+
+    Consecutive segments from the same speaker are joined on one line.
+
+    Args:
+        segments: Segment dicts with ``speaker`` and ``text``.
+        names: Optional mapping from speaker id to player name.
+
+    Returns:
+        The transcript text.
+    """
+    names = names or {}
+    lines = []
+    last = None
+    for seg in segments:
+        text = seg["text"].strip()
+        if not text:
+            continue
+        speaker = names.get(seg["speaker"], seg["speaker"]) if seg["speaker"] else None
+        if speaker and lines and speaker == last:
+            lines[-1] += " " + text
+        else:
+            lines.append(f"[{speaker}]: {text}" if speaker else text)
+        last = speaker
+    return "\n".join(lines)
+
+
+def _transcribe_file(client, chunk_path: str, config: dict, retries: int = 3, calibration=None) -> str:
+    """Transcribe a single audio file using Mistral Voxtral API with retry logic.
+
+    Args:
+        client: Mistral client.
+        chunk_path: Audio file to transcribe.
+        config: Campaign configuration dict.
+        retries: Attempts before giving up.
+        calibration: Optional :class:`voice_profiles.Calibration`. With speaker labels on,
+            it is prepended to the audio so speaker ids can be replaced with player names.
+
+    Returns:
+        The transcript text.
+    """
+    diarize = config.get("diarize", False)
+    calibration = calibration if diarize else None
+
+    upload_path = chunk_path
+    if calibration:
+        upload_path = os.path.splitext(chunk_path)[0] + "__voices.flac"
+        prepend_calibration(chunk_path, calibration, upload_path)
+    try:
+        result = _request_transcription(client, upload_path, config, diarize, retries)
+    finally:
+        if upload_path != chunk_path:
+            try:
+                os.remove(upload_path)
+            except OSError:
+                pass
+
+    segments = _segments_of(result) if diarize else []
+    if segments:
+        names = {}
+        if calibration:
+            names = map_speakers(segments, calibration)
+            segments = [seg for seg in segments if not is_calibration_segment(seg, calibration)]
+        return format_segments(segments, names)
+    if calibration:
+        # Without segments the calibration speech cannot be told apart from the session.
+        return ""
+    return result.text if hasattr(result, "text") else str(result)
+
+
+def load_calibration(config: dict):
+    """Return the voice calibration to use, or None when speaker labels are off or no voice is saved."""
+    if not config.get("diarize", False):
+        return None
+    try:
+        return build_calibration(config)
+    except Exception:  # pylint: disable=broad-except
+        log.exception("Could not build the voice calibration; transcribing without names")
+        return None
 
 
 TRANSCRIPT_EXTENSIONS = {".txt", ".md", ".text"}
@@ -223,6 +326,9 @@ class TranscriptionWorker(QObject):
             ]
             total = sum(len(chunks) for chunks in per_file_chunks)
             file_count = len(paths)
+            calibration = load_calibration(self._config) if total else None
+            if calibration:
+                log.info("Voice calibration: %s", ", ".join(name for name, _s, _e in calibration.windows))
             full_text_parts = []
             done = 0
 
@@ -250,7 +356,7 @@ class TranscriptionWorker(QObject):
                 for chunk_path in chunks:
                     done += 1
                     self.progress.emit(done, total)
-                    text = _transcribe_file(client, chunk_path, self._config)
+                    text = _transcribe_file(client, chunk_path, self._config, calibration=calibration)
                     log.info("  chunk %d/%d transcribed, %d chars", done, total, len(text))
                     file_parts.append(text)
                     self.chunk_completed.emit(done - 1, text)
@@ -318,10 +424,11 @@ class LiveTranscriptionWorker(QObject):
                 return
 
             flac_path = self._encode_source()
+            calibration = load_calibration(self._config)
             # Closing the client releases its connection pool and event loop. Left to
             # the garbage collector they pile up and are torn down in bursts instead.
             with mistral_cls(api_key=api_key) as client:
-                text = _transcribe_file(client, flac_path, self._config)
+                text = _transcribe_file(client, flac_path, self._config, calibration=calibration)
             text = _strip_stt_artifacts(text)
 
             self.completed.emit(text)
@@ -369,6 +476,92 @@ def start_live_transcription(source, config: dict) -> tuple[QThread, LiveTranscr
     """
     thread = QThread()
     worker = LiveTranscriptionWorker(source, config)
+    worker.moveToThread(thread)
+    thread.started.connect(worker.run)
+    worker.completed.connect(thread.quit)
+    worker.error.connect(thread.quit)
+    return thread, worker
+
+
+# ── Speaker analysis (naming voices after a session) ──────
+
+ANALYSIS_MAX_MINUTES = 30
+
+
+class SpeakerAnalysis:
+    """Result of a speaker analysis: the analyzed audio and its diarized segments.
+
+    Attributes:
+        samples: Mono int16 audio (the start of the recording), at its own sample rate.
+        segments: Segment dicts (``start``, ``end``, ``speaker``, ``text``), times
+            relative to ``samples``.
+        sample_rate: Sample rate of ``samples``.
+    """
+
+    def __init__(self, samples, segments: list[dict], sample_rate: int):
+        self.samples = samples
+        self.segments = segments
+        self.sample_rate = sample_rate
+
+
+class SpeakerAnalysisWorker(QObject):
+    """Diarizes the start of a recording, without calibration, to find who speaks when."""
+
+    completed = Signal(object)  # SpeakerAnalysis
+    error = Signal(str)
+
+    def __init__(self, audio_path: str, config: dict):
+        """Initialize the worker.
+
+        Args:
+            audio_path: Session recording to analyze.
+            config: Campaign configuration dict.
+        """
+        super().__init__()
+        self._audio_path = audio_path
+        self._config = config
+
+    def run(self):
+        """Transcribe up to ``ANALYSIS_MAX_MINUTES`` of audio with speaker ids and emit the result."""
+        tmp_path = os.path.join(os.path.dirname(self._audio_path), "voice_analysis.flac")
+        try:
+            api_key = self._config.get("api_key", "")
+            if not api_key:
+                self.error.emit(tr("transcriber.error.no_api_key"))
+                return
+            samples, sr = load_audio_mono(self._audio_path, max_seconds=ANALYSIS_MAX_MINUTES * 60)
+            sf.write(tmp_path, samples, sr, format="FLAC")
+            with mistral_class()(api_key=api_key) as client:
+                result = _request_transcription(client, tmp_path, self._config, diarize=True)
+            segments = [seg for seg in _segments_of(result) if seg["speaker"]]
+            log.info(
+                "Speaker analysis: %d segment(s), %d speaker(s)",
+                len(segments),
+                len({seg["speaker"] for seg in segments}),
+            )
+            self.completed.emit(SpeakerAnalysis(samples, segments, sr))
+        except Exception as e:
+            log.exception("Speaker analysis failed")
+            self.error.emit(tr("voices.identify.error", error=e))
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def start_speaker_analysis(audio_path: str, config: dict) -> tuple[QThread, SpeakerAnalysisWorker]:
+    """Create a speaker analysis worker in a new thread.
+
+    Args:
+        audio_path: Session recording to analyze.
+        config: Campaign configuration dict.
+
+    Returns:
+        The (thread, worker) pair; the caller starts the thread.
+    """
+    thread = QThread()
+    worker = SpeakerAnalysisWorker(audio_path, config)
     worker.moveToThread(thread)
     thread.started.connect(worker.run)
     worker.completed.connect(thread.quit)

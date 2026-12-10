@@ -167,6 +167,10 @@ class SettingsDialog(QDialog):
         self.bias_edit.setPlaceholderText(tr("settings.advanced.bias_placeholder"))
         adv_layout.addRow(tr("settings.advanced.bias_label"), self.bias_edit)
 
+        self.diarize_check = QCheckBox(tr("settings.advanced.diarize"))
+        self.diarize_check.setToolTip(tr("settings.advanced.diarize_tooltip"))
+        adv_layout.addRow(self.diarize_check)
+
         self.themed_cursors_check = QCheckBox(tr("settings.advanced.themed_cursors"))
         adv_layout.addRow(self.themed_cursors_check)
 
@@ -335,6 +339,7 @@ class SettingsDialog(QDialog):
 
         bias = self._config.get("context_bias", [])
         self.bias_edit.setPlainText("\n".join(bias))
+        self.diarize_check.setChecked(self._config.get("diarize", False))
 
         # Language
         lang = self._config.get("language", "en")
@@ -375,6 +380,7 @@ class SettingsDialog(QDialog):
 
         bias_text = self.bias_edit.toPlainText().strip()
         self._config["context_bias"] = [line.strip() for line in bias_text.split("\n") if line.strip()]
+        self._config["diarize"] = self.diarize_check.isChecked()
 
         # Language
         new_lang = self.language_combo.currentData()

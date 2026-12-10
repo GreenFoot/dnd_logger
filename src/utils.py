@@ -29,7 +29,7 @@ _DEFAULT_CONFIG = {
     "sample_rate": 16000,
     "channels": 1,
     "chunk_duration_minutes": 60,
-    "transcription_model": "voxtral-mini-latest",
+    "transcription_model": "voxtral-mini-transcribe-3",
     "summary_model": "mistral-large-latest",
     # Summarization backend: "mistral" or "claude_cli". Personal (not shared):
     # the Claude CLI is a per-machine install, other players may not have it.

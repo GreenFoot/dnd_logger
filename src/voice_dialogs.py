@@ -6,6 +6,7 @@ import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -14,6 +15,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -32,6 +35,7 @@ from .voice_profiles import (
     save_profile,
     speech_seconds,
 )
+from .voiceprint import MIN_SEGMENT_SECONDS
 
 log = logging.getLogger("dndlogger.voices")
 
@@ -277,10 +281,13 @@ class VoiceCalibrationDialog(QDialog):
 class SpeakerNamingDialog(QDialog):
     """Shows the voices found in a recording and lets the user say who each one is.
 
-    The named voices are saved as voice profiles, cut from the recording itself.
+    Voices that did not form a group of their own can still be named line by line, from a
+    searchable list of the recording's lines. Named voices are saved as voice profiles,
+    cut from the recording itself.
     """
 
     _SAMPLE_CHARS = 110
+    _MAX_PLAY_SECONDS = 12
 
     def __init__(self, analysis, config: dict, parent=None):
         """Initialize the dialog.
@@ -293,12 +300,14 @@ class SpeakerNamingDialog(QDialog):
         super().__init__(parent)
         self._analysis = analysis
         self._config = config
-        self._combos = {}
+        self._combos = {}  # group index -> name combo
+        self._manual = {}  # segment index -> name, for lines picked by hand
         self.saved_names = []
 
         self.setWindowTitle(tr("voices.identify.title"))
-        self.setMinimumSize(640, 420)
+        self.setMinimumSize(760, 640)
         layout = QVBoxLayout(self)
+        known = [p["name"] for p in load_profiles(config)]
 
         hint = QLabel(tr("voices.identify.hint"))
         hint.setWordWrap(True)
@@ -314,37 +323,72 @@ class SpeakerNamingDialog(QDialog):
         scroll.setWidget(grid_host)
         layout.addWidget(scroll, 1)
 
-        known = [p["name"] for p in load_profiles(config)]
-        for row, (speaker, segs) in enumerate(self._speakers()):
-            talk = sum(s["end"] - s["start"] for s in segs)
-            longest = max(segs, key=lambda s: s["end"] - s["start"])
-            sample = longest["text"].strip()
-            if len(sample) > self._SAMPLE_CHARS:
-                sample = sample[: self._SAMPLE_CHARS].rstrip() + "…"
-
+        segments = analysis.segments
+        for row, members in enumerate(analysis.groups):
+            talk = sum(segments[i]["end"] - segments[i]["start"] for i in members)
+            sample = self._shorten(segments[members[0]]["text"])
             title = QLabel(
-                f"<b>{speaker}</b><br><span style='color: gray;'>"
-                f"{tr('voices.identify.talk_time', seconds=int(talk))}</span>"
+                f"<b>{tr('voices.identify.voice_label', n=row + 1)}</b><br><span style='color: gray;'>"
+                f"{tr('voices.identify.talk_time', seconds=int(talk), count=len(members))}</span>"
             )
             btn_play = QPushButton(tr("voices.calib.btn_play"))
-            btn_play.clicked.connect(lambda _c=False, s=longest: self._play_segment(s))
+            btn_play.clicked.connect(lambda _c=False, i=members[0]: self._play_segment(i))
             text = QLabel(f"« {sample} »")
             text.setWordWrap(True)
-            combo = QComboBox()
-            combo.setEditable(True)
-            combo.addItem("")
-            combo.addItems(known)
-            combo.lineEdit().setPlaceholderText(tr("voices.identify.name_placeholder"))
-            combo.setMinimumWidth(150)
-            self._combos[speaker] = combo
-
+            combo = self._name_combo(known)
+            suggestion = analysis.suggestions[row] if row < len(analysis.suggestions) else None
+            if suggestion:
+                combo.setEditText(suggestion)
+            self._combos[row] = combo
             grid.addWidget(title, row, 0)
             grid.addWidget(btn_play, row, 1)
             grid.addWidget(text, row, 2)
             grid.addWidget(combo, row, 3)
+        if not analysis.groups:
+            grid.addWidget(QLabel(tr("voices.identify.none_found")), 0, 0)
+
+        pick_title = QLabel(f"<b>{tr('voices.identify.pick_heading')}</b>")
+        layout.addWidget(pick_title)
+        pick_hint = QLabel(tr("voices.identify.pick_hint"))
+        pick_hint.setWordWrap(True)
+        pick_hint.setObjectName("subheading")
+        layout.addWidget(pick_hint)
+
+        self._filter = QLineEdit()
+        self._filter.setPlaceholderText(tr("voices.identify.filter_placeholder"))
+        self._filter.textChanged.connect(self._apply_filter)
+        layout.addWidget(self._filter)
+
+        self._lines = QListWidget()
+        self._lines.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self._lines.itemDoubleClicked.connect(lambda item: self._play_segment(item.data(Qt.ItemDataRole.UserRole)))
+        for i, seg in enumerate(segments):
+            if seg["end"] - seg["start"] < MIN_SEGMENT_SECONDS:
+                continue
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, i)
+            self._lines.addItem(item)
+            self._refresh_item(item)
+        layout.addWidget(self._lines, 1)
+
+        pick_row = QHBoxLayout()
+        btn_play_line = QPushButton(tr("voices.calib.btn_play"))
+        btn_play_line.clicked.connect(self._play_selected)
+        self._pick_combo = self._name_combo(known)
+        btn_assign = QPushButton(tr("voices.identify.btn_assign"))
+        btn_assign.clicked.connect(self._assign_selected)
+        btn_unassign = QPushButton(tr("voices.identify.btn_unassign"))
+        btn_unassign.clicked.connect(self._unassign_selected)
+        pick_row.addWidget(btn_play_line)
+        pick_row.addStretch(1)
+        pick_row.addWidget(self._pick_combo)
+        pick_row.addWidget(btn_assign)
+        pick_row.addWidget(btn_unassign)
+        layout.addLayout(pick_row)
 
         self._status = QLabel("")
         self._status.setStyleSheet("color: #ff6b6b;")
+        self._status.setWordWrap(True)
         layout.addWidget(self._status)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -353,31 +397,83 @@ class SpeakerNamingDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-    def _speakers(self) -> list[tuple[str, list[dict]]]:
-        """Return each speaker id with its segments, in order of first appearance."""
-        groups = {}
-        for seg in self._analysis.segments:
-            groups.setdefault(seg["speaker"], []).append(seg)
-        return list(groups.items())
+    def _shorten(self, text: str) -> str:
+        text = " ".join(text.split())
+        if len(text) > self._SAMPLE_CHARS:
+            text = text[: self._SAMPLE_CHARS].rstrip() + "…"
+        return text
 
-    def _play_segment(self, segment: dict):
+    @staticmethod
+    def _name_combo(known: list[str]) -> QComboBox:
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.addItem("")
+        combo.addItems(known)
+        combo.lineEdit().setPlaceholderText(tr("voices.identify.name_placeholder"))
+        combo.setMinimumWidth(150)
+        return combo
+
+    def _refresh_item(self, item: QListWidgetItem):
+        """Show a line's time, text and, when picked by hand, who it was given to."""
+        i = item.data(Qt.ItemDataRole.UserRole)
+        seg = self._analysis.segments[i]
+        minutes, seconds = divmod(int(seg["start"]), 60)
+        label = f"{minutes:02d}:{seconds:02d}   {self._shorten(seg['text'])}"
+        if i in self._manual:
+            label = f"[{self._manual[i]}]   {label}"
+        item.setText(label)
+
+    def _apply_filter(self, text: str):
+        needle = text.strip().casefold()
+        for row in range(self._lines.count()):
+            item = self._lines.item(row)
+            item.setHidden(bool(needle) and needle not in item.text().casefold())
+
+    def _play_segment(self, index: int):
+        seg = self._analysis.segments[index]
         sr = self._analysis.sample_rate
-        start = int(segment["start"] * sr)
-        end = int(min(segment["end"], segment["start"] + 12) * sr)
+        start = int(seg["start"] * sr)
+        end = int(min(seg["end"], seg["start"] + self._MAX_PLAY_SECONDS) * sr)
         _play(self._analysis.samples[start:end], sr)
 
-    def _save(self):
-        """Save a voice profile for every named speaker, merging ids given the same name."""
+    def _play_selected(self):
+        items = self._lines.selectedItems()
+        if items:
+            self._play_segment(items[0].data(Qt.ItemDataRole.UserRole))
+
+    def _assign_selected(self):
+        name = self._pick_combo.currentText().strip()
+        if not name:
+            self._status.setText(tr("voices.calib.need_name"))
+            return
+        self._status.setText("")
+        for item in self._lines.selectedItems():
+            self._manual[item.data(Qt.ItemDataRole.UserRole)] = name
+            self._refresh_item(item)
+
+    def _unassign_selected(self):
+        for item in self._lines.selectedItems():
+            self._manual.pop(item.data(Qt.ItemDataRole.UserRole), None)
+            self._refresh_item(item)
+
+    def _segments_by_name(self) -> dict[str, tuple[str, list[int]]]:
+        """Collect each name's lines: lines picked by hand first, then its voice groups' lines."""
         by_name = {}
-        speakers = dict(self._speakers())
-        for speaker, combo in self._combos.items():
+        for i, name in self._manual.items():
+            by_name.setdefault(name.casefold(), (name, []))[1].append(i)
+        for row, combo in self._combos.items():
             name = combo.currentText().strip()
             if name:
-                by_name.setdefault(name.casefold(), (name, []))[1].extend(speakers[speaker])
+                lines = [i for i in self._analysis.groups[row] if i not in self._manual]
+                by_name.setdefault(name.casefold(), (name, []))[1].extend(lines)
+        return by_name
 
+    def _save(self):
+        """Save a voice profile for every name, cut from the lines given to it."""
         sr = self._analysis.sample_rate
         too_little = []
-        for name, segs in by_name.values():
+        for name, indices in self._segments_by_name().values():
+            segs = [self._analysis.segments[i] for i in indices]
             clip = clip_from_segments(self._analysis.samples, sr, segs)
             if speech_seconds(clip, sr) < MIN_SPEECH_SECONDS:
                 too_little.append(name)
@@ -386,7 +482,7 @@ class SpeakerNamingDialog(QDialog):
             if name not in self.saved_names:
                 self.saved_names.append(name)
         if too_little:
-            # Keep the dialog open: the user can clear those names and save again.
+            # Keep the dialog open: the user can pick more lines for them, or clear the name.
             self._status.setText(tr("voices.identify.too_little", name=", ".join(too_little)))
             return
         self.accept()

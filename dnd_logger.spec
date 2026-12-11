@@ -15,6 +15,8 @@ webengine_core_datas, webengine_core_binaries, webengine_core_hiddenimports = co
     "PySide6.QtWebEngineCore"
 )
 edge_tts_datas, edge_tts_binaries, edge_tts_hiddenimports = collect_all("edge_tts")
+# sherpa-onnx ships native libraries (ONNX Runtime) for the voiceprint model.
+sherpa_datas, sherpa_binaries, sherpa_hiddenimports = collect_all("sherpa_onnx")
 
 # Speakeasy-generated mistralai uses star imports and importlib.import_module for
 # lazy attribute access, neither of which PyInstaller's modulegraph follows.
@@ -25,7 +27,7 @@ mistralai_hiddenimports = collect_submodules("mistralai")
 a = Analysis(
     ["main.py"],
     pathex=[],
-    binaries=webengine_binaries + webengine_core_binaries + edge_tts_binaries,
+    binaries=webengine_binaries + webengine_core_binaries + edge_tts_binaries + sherpa_binaries,
     datas=[
         ("assets/fonts", "assets/fonts"),
         ("assets/styles", "assets/styles"),
@@ -34,7 +36,8 @@ a = Analysis(
     ]
     + webengine_datas
     + webengine_core_datas
-    + edge_tts_datas,
+    + edge_tts_datas
+    + sherpa_datas,
     hiddenimports=[
         "sounddevice",
         "soundfile",
@@ -59,6 +62,7 @@ a = Analysis(
     + webengine_hiddenimports
     + webengine_core_hiddenimports
     + edge_tts_hiddenimports
+    + sherpa_hiddenimports
     + mistralai_hiddenimports,
     hookspath=[],
     hooksconfig={},

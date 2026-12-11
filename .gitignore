@@ -35,3 +35,6 @@ nul
 
 # Virtual environment
 .venv/
+
+# Voiceprint model (downloaded on first use)
+models/

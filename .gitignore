@@ -38,3 +38,6 @@ nul
 
 # Voiceprint model (downloaded on first use)
 models/
+
+# Voice clips made from Edge voices
+tts_clips/

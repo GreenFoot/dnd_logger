@@ -9,12 +9,17 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QTextEdit,
@@ -29,6 +34,13 @@ from .campaign_assistant import get_default_campaign_assistant
 from .filigree_overlay import GoldFiligreeOverlay
 from .i18n import set_language, tr
 from .mistral_compat import mistral_class
+from .pronunciation import (
+    ACCEPTED_PHONEMES,
+    campaign_text,
+    format_hints,
+    parse_hints_text,
+    suggest_hints,
+)
 from .quest_extractor import get_default_quest_extraction
 from .summarizer import (
     PROVIDER_CLAUDE_CLI,
@@ -36,9 +48,23 @@ from .summarizer import (
     get_default_condense,
     get_default_summary_system,
 )
+from .tts_engine import (
+    DEFAULT_EXPRESSIVENESS,
+    TTS_PROVIDER_EDGE,
+    TTS_PROVIDER_MISTRAL,
+    create_tts_thread,
+    edge_voices_for,
+    make_edge_clip,
+    mistral_voice_for,
+    mistral_voices_for,
+)
 from .utils import (
     active_campaign_name,
     campaign_drive_config,
+    ensure_dir,
+    journal_path,
+    project_root,
+    quest_log_path,
     resource_path,
     save_config,
 )
@@ -56,6 +82,12 @@ class SettingsDialog(QDialog):
         self._auth_worker = None
         self._folder_thread = None
         self._folder_worker = None
+        self._preview = None  # (thread, engine) of the voice preview being played
+        self._clip_thread = None
+        self._clip_worker = None
+        self._hints_thread = None
+        self._hints_worker = None
+        self._old_previews = []  # stopped previews whose thread has not finished yet
         self.setWindowTitle(tr("settings.title"))
         self.setMinimumWidth(840)
         self._build_ui()
@@ -124,6 +156,7 @@ class SettingsDialog(QDialog):
         summary_layout.addRow("", self.claude_status)
 
         ai_layout.addWidget(summary_group)
+
         ai_layout.addStretch()
 
         self.tabs.addTab(ai_tab, tr("settings.tab.ai"))
@@ -149,6 +182,119 @@ class SettingsDialog(QDialog):
         audio_layout.addRow(tr("settings.audio.sample_rate_label"), self.sample_rate_spin)
 
         self.tabs.addTab(audio_tab, tr("settings.tab.audio"))
+
+        # === Voice Tab === read aloud with free Edge voices or Mistral Voxtral
+        voice_tab = QWidget()
+        voice_layout = QVBoxLayout(voice_tab)
+        tts_group = QGroupBox(tr("settings.ai.tts_group"))
+        tts_layout = QFormLayout(tts_group)
+
+        self.tts_provider_combo = QComboBox()
+        self.tts_provider_combo.addItem(tr("settings.ai.tts_provider_edge"), TTS_PROVIDER_EDGE)
+        self.tts_provider_combo.addItem(tr("settings.ai.tts_provider_mistral"), TTS_PROVIDER_MISTRAL)
+        self.tts_provider_combo.currentIndexChanged.connect(self._on_tts_provider_changed)
+        tts_layout.addRow(tr("settings.ai.tts_provider_label"), self.tts_provider_combo)
+
+        # Filled for the language picked in the Advanced tab, see _refresh_tts_voices
+        self.tts_voice_combo = QComboBox()
+        tts_layout.addRow(tr("settings.ai.tts_voice_label"), self.tts_voice_combo)
+
+        clip_row = QHBoxLayout()
+        self.tts_clip_edit = QLineEdit()
+        self.tts_clip_edit.setPlaceholderText(tr("settings.ai.tts_clip_placeholder"))
+        self.tts_clip_edit.setClearButtonEnabled(True)
+        self.tts_clip_edit.textChanged.connect(lambda _t: self._on_tts_provider_changed())
+        self.btn_tts_clip = QPushButton(tr("settings.ai.tts_btn_browse"))
+        self.btn_tts_clip.clicked.connect(self._browse_tts_clip)
+        clip_row.addWidget(self.tts_clip_edit, stretch=1)
+        clip_row.addWidget(self.btn_tts_clip)
+        tts_layout.addRow(tr("settings.ai.tts_clip_label"), clip_row)
+
+        # Make a clip from an Edge voice: a free way to get e.g. a deep male narrator
+        edge_clip_row = QHBoxLayout()
+        self.edge_clip_voice_combo = QComboBox()
+        self.edge_clip_pitch_spin = QSpinBox()
+        self.edge_clip_pitch_spin.setRange(-40, 20)
+        self.edge_clip_pitch_spin.setSuffix(" Hz")
+        self.edge_clip_pitch_spin.setValue(-12)
+        self.edge_clip_pitch_spin.setToolTip(tr("settings.ai.tts_edge_pitch_tip"))
+        self.edge_clip_rate_spin = QSpinBox()
+        self.edge_clip_rate_spin.setRange(-40, 20)
+        self.edge_clip_rate_spin.setSuffix(" %")
+        self.edge_clip_rate_spin.setValue(-8)
+        self.edge_clip_rate_spin.setToolTip(tr("settings.ai.tts_edge_rate_tip"))
+        self.btn_edge_clip = QPushButton(tr("settings.ai.tts_btn_make_clip"))
+        self.btn_edge_clip.clicked.connect(self._make_edge_clip)
+        edge_clip_row.addWidget(self.edge_clip_voice_combo, stretch=1)
+        edge_clip_row.addWidget(QLabel(tr("settings.ai.tts_edge_pitch_label")))
+        edge_clip_row.addWidget(self.edge_clip_pitch_spin)
+        edge_clip_row.addWidget(QLabel(tr("settings.ai.tts_edge_rate_label")))
+        edge_clip_row.addWidget(self.edge_clip_rate_spin)
+        edge_clip_row.addWidget(self.btn_edge_clip)
+        tts_layout.addRow(tr("settings.ai.tts_edge_clip_label"), edge_clip_row)
+
+        # Speaker guidance: higher stays closer to the voice from one paragraph to the next
+        self.tts_expr_spin = QDoubleSpinBox()
+        self.tts_expr_spin.setRange(0.5, 5.0)
+        self.tts_expr_spin.setSingleStep(0.5)
+        self.tts_expr_spin.setDecimals(1)
+        self.tts_expr_spin.setSpecialValueText(tr("settings.ai.tts_expr_auto"))
+        self.tts_expr_spin.setValue(DEFAULT_EXPRESSIVENESS)
+        self.tts_expr_spin.setToolTip(tr("settings.ai.tts_expr_tip"))
+        expr_row = QHBoxLayout()
+        expr_row.addWidget(self.tts_expr_spin)
+        expr_row.addStretch(1)
+        tts_layout.addRow(tr("settings.ai.tts_expr_label"), expr_row)
+
+        preview_row = QHBoxLayout()
+        self.btn_tts_preview = QPushButton(tr("settings.ai.tts_btn_preview"))
+        self.btn_tts_preview.setObjectName("btn_primary")
+        self.btn_tts_preview.clicked.connect(self._toggle_tts_preview)
+        self.tts_preview_status = QLabel("")
+        self.tts_preview_status.setWordWrap(True)
+        self.tts_preview_status.setStyleSheet("font-size: 11px;")
+        preview_row.addWidget(self.btn_tts_preview)
+        preview_row.addWidget(self.tts_preview_status, stretch=1)
+        tts_layout.addRow("", preview_row)
+
+        tts_note = QLabel(tr("settings.ai.tts_note"))
+        tts_note.setStyleSheet("color: #8899aa; font-size: 11px;")
+        tts_note.setWordWrap(True)
+        tts_layout.addRow("", tts_note)
+
+        voice_layout.addWidget(tts_group)
+
+        # Pronunciation hints — per campaign, shared with the other players
+        hints_group = QGroupBox(tr("settings.ai.tts_hints_group"))
+        hints_layout = QVBoxLayout(hints_group)
+        hints_help = QLabel(tr("settings.ai.tts_hints_help"))
+        hints_help.setStyleSheet("color: #8899aa; font-size: 11px;")
+        hints_help.setWordWrap(True)
+        hints_help.setToolTip(" ".join(sorted(ACCEPTED_PHONEMES)))
+        hints_layout.addWidget(hints_help)
+        self.tts_hints_edit = QPlainTextEdit()
+        self.tts_hints_edit.setPlaceholderText("Waterdeep = w \u0254 t \u0259 r d i p\nThrow = \u03b8 r o\u028a")
+        self.tts_hints_edit.setMinimumHeight(110)
+        self.tts_hints_edit.textChanged.connect(self._check_tts_hints)
+        hints_layout.addWidget(self.tts_hints_edit)
+        hints_row = QHBoxLayout()
+        self.btn_tts_hints = QPushButton(tr("settings.ai.tts_btn_suggest_hints"))
+        self.btn_tts_hints.setToolTip(tr("settings.ai.tts_suggest_tip"))
+        self.btn_tts_hints.clicked.connect(self._suggest_tts_hints)
+        self.tts_hints_status = QLabel("")
+        self.tts_hints_status.setWordWrap(True)
+        self.tts_hints_status.setStyleSheet("font-size: 11px;")
+        hints_row.addWidget(self.btn_tts_hints)
+        hints_row.addWidget(self.tts_hints_status, stretch=1)
+        hints_layout.addLayout(hints_row)
+        voice_layout.addWidget(hints_group)
+        voice_layout.addStretch()
+        # Scroll rather than squeeze: wrapped labels overlap the rows when the tab is too short
+        voice_scroll = QScrollArea()
+        voice_scroll.setWidgetResizable(True)
+        voice_scroll.setFrameShape(QFrame.NoFrame)
+        voice_scroll.setWidget(voice_tab)
+        self.tabs.addTab(voice_scroll, tr("settings.tab.voice"))
 
         # === Advanced Tab ===
         adv_tab = QWidget()
@@ -190,6 +336,7 @@ class SettingsDialog(QDialog):
         self.language_combo.addItem("Nederlands", "nl")
         self.language_combo.addItem("Português", "pt")
         adv_layout.addRow(tr("settings.advanced.language_label"), self.language_combo)
+        self.language_combo.currentIndexChanged.connect(lambda _i: self._refresh_tts_voices())
 
         self.tabs.addTab(adv_tab, tr("settings.tab.advanced"))
 
@@ -323,6 +470,20 @@ class SettingsDialog(QDialog):
         self._refresh_claude_models()
         self._on_provider_changed()
 
+        # Read-aloud backend
+        tts_idx = self.tts_provider_combo.findData(self._config.get("tts_provider", TTS_PROVIDER_EDGE))
+        self.tts_provider_combo.setCurrentIndex(max(tts_idx, 0))
+        self._refresh_tts_voices(self._config.get("tts_voice", ""), self._config.get("language", "en"))
+        self.tts_clip_edit.setText(self._config.get("tts_voice_clip", ""))
+        try:
+            expr = float(self._config.get("tts_expressiveness", DEFAULT_EXPRESSIVENESS) or 0)
+        except (TypeError, ValueError):
+            expr = DEFAULT_EXPRESSIVENESS
+        self.tts_expr_spin.setValue(expr if expr >= 1 else self.tts_expr_spin.minimum())
+        hints = self._config.get("tts_phoneme_hints") or {}
+        self.tts_hints_edit.setPlainText(format_hints(hints if isinstance(hints, dict) else {}))
+        self._on_tts_provider_changed()
+
         # Device
         dev = self._config.get("audio_device")
         if dev is not None:
@@ -370,6 +531,11 @@ class SettingsDialog(QDialog):
         self._config["summary_model"] = self.summary_model_edit.text().strip() or "mistral-large-latest"
         self._config["summary_provider"] = self.provider_combo.currentData()
         self._config["claude_model"] = self.claude_model_combo.currentData() or ""
+        self._config["tts_provider"] = self.tts_provider_combo.currentData()
+        self._config["tts_voice"] = self._selected_tts_voice()
+        self._config["tts_voice_clip"] = self.tts_clip_edit.text().strip()
+        self._config["tts_expressiveness"] = self._tts_expressiveness()
+        self._config["tts_phoneme_hints"] = parse_hints_text(self.tts_hints_edit.toPlainText())[0]
         self._config["audio_device"] = self.device_combo.currentData()
         # Indices shift when devices come and go: the recorder finds the input by name.
         self._config["audio_device_name"] = (
@@ -621,6 +787,253 @@ class SettingsDialog(QDialog):
         self.claude_model_combo.setEnabled(uses_claude and claude_cli.is_available())
         self.btn_refresh_claude.setEnabled(uses_claude)
 
+    def _on_tts_provider_changed(self, _index: int = 0):
+        """Enable the Voxtral voice fields only when Voxtral reads aloud."""
+        uses_mistral = self.tts_provider_combo.currentData() == TTS_PROVIDER_MISTRAL
+        for widget in (
+            self.tts_voice_combo,
+            self.tts_clip_edit,
+            self.btn_tts_clip,
+            self.edge_clip_voice_combo,
+            self.edge_clip_pitch_spin,
+            self.edge_clip_rate_spin,
+            self.btn_edge_clip,
+            self.tts_expr_spin,
+        ):
+            widget.setEnabled(uses_mistral)
+        # A voice clip replaces the preset voice
+        self.tts_voice_combo.setEnabled(uses_mistral and not self.tts_clip_edit.text().strip())
+
+    def _refresh_tts_voices(self, voice_id: str | None = None, language: str | None = None):
+        """List the Voxtral voices for the chosen language, marked by gender.
+
+        Args:
+            voice_id: Voice to select; defaults to the one selected now.
+            language: App language; defaults to the one picked in the Advanced tab.
+        """
+        if voice_id is None:
+            voice_id = self._selected_tts_voice()
+        if language is None:
+            language = self.language_combo.currentData() or "en"
+        voice_id = mistral_voice_for(voice_id, language)
+        self.tts_voice_combo.blockSignals(True)
+        self.tts_voice_combo.clear()
+        for vid, name, locale, gender in mistral_voices_for(language):
+            sign = "\u2640" if gender == "F" else "\u2642"
+            label = f"{name} {sign}"
+            if locale.startswith("en"):
+                label += f"  \u00b7  {tr('settings.ai.tts_accent_' + locale[3:].lower())}"
+            self.tts_voice_combo.addItem(label, vid)
+        if self.tts_voice_combo.findData(voice_id) < 0:
+            # A saved custom voice set by hand in config.json: keep it selectable
+            self.tts_voice_combo.addItem(voice_id, voice_id)
+        self.tts_voice_combo.setCurrentIndex(self.tts_voice_combo.findData(voice_id))
+        self.tts_voice_combo.blockSignals(False)
+
+        current_edge = self.edge_clip_voice_combo.currentData()
+        self.edge_clip_voice_combo.clear()
+        for short_name, name, region, gender in edge_voices_for(language):
+            sign = "\u2640" if gender == "F" else "\u2642"
+            self.edge_clip_voice_combo.addItem(f"{name} {sign}  \u00b7  {region}", short_name)
+        self.edge_clip_voice_combo.setCurrentIndex(max(self.edge_clip_voice_combo.findData(current_edge), 0))
+
+    def _check_tts_hints(self):
+        """Count the valid pronunciation lines and name the ones Voxtral would refuse."""
+        hints, errors = parse_hints_text(self.tts_hints_edit.toPlainText())
+        if errors:
+            self.tts_hints_status.setText(
+                tr("settings.ai.tts_hints_invalid", count=len(hints), lines="; ".join(errors))
+            )
+            self.tts_hints_status.setStyleSheet("color: #ff6b6b; font-size: 11px;")
+        else:
+            self.tts_hints_status.setText(tr("settings.ai.tts_hints_count", count=len(hints)) if hints else "")
+            self.tts_hints_status.setStyleSheet("color: #8899aa; font-size: 11px;")
+
+    def _suggest_tts_hints(self):
+        """Ask the summary AI for pronunciations of the campaign's English terms and names."""
+        if self._hints_thread:
+            return
+        config = dict(self._config)
+        config["api_key"] = self.api_key_edit.text().strip()
+        config["summary_provider"] = self.provider_combo.currentData()
+        config["claude_model"] = self.claude_model_combo.currentData() or ""
+        config["summary_model"] = self.summary_model_edit.text().strip() or "mistral-large-latest"
+        text = campaign_text([quest_log_path(self._config), journal_path(self._config)])
+        if not text.strip():
+            self.tts_hints_status.setText(tr("settings.ai.tts_hints_no_text"))
+            self.tts_hints_status.setStyleSheet("color: #ff6b6b; font-size: 11px;")
+            return
+        known = parse_hints_text(self.tts_hints_edit.toPlainText())[0]
+        self._hints_worker = _HintsWorker(config, text, self.language_combo.currentData(), known)
+        self._hints_thread = QThread()
+        self._hints_worker.moveToThread(self._hints_thread)
+        self._hints_thread.started.connect(self._hints_worker.run)
+        self._hints_worker.finished.connect(self._on_tts_hints_suggested)
+        self._hints_worker.error.connect(self._on_tts_hints_error)
+        self.btn_tts_hints.setEnabled(False)
+        self.tts_hints_status.setText(tr("settings.ai.tts_hints_suggesting"))
+        self.tts_hints_status.setStyleSheet("color: #8899aa; font-size: 11px;")
+        self._hints_thread.start()
+
+    def _end_hints_worker(self):
+        """Release the suggestion worker thread."""
+        if self._hints_thread:
+            self._hints_thread.quit()
+            self._hints_thread.wait()
+        self._hints_thread = None
+        self._hints_worker = None
+        self.btn_tts_hints.setEnabled(True)
+
+    def _on_tts_hints_suggested(self, hints: dict):
+        """Append the suggested words to the list, for the user to review."""
+        self._end_hints_worker()
+        if hints:
+            current = self.tts_hints_edit.toPlainText().rstrip()
+            added = format_hints(hints)
+            self.tts_hints_edit.setPlainText(f"{current}\n{added}" if current else added)
+        self._check_tts_hints()
+        self.tts_hints_status.setText(
+            tr("settings.ai.tts_hints_suggested", count=len(hints)) + "  " + self.tts_hints_status.text()
+        )
+
+    def _on_tts_hints_error(self, message: str):
+        """Show why no suggestion came back."""
+        self._end_hints_worker()
+        self.tts_hints_status.setText(tr("settings.ai.tts_hints_failed", error=message))
+        self.tts_hints_status.setStyleSheet("color: #ff6b6b; font-size: 11px;")
+
+    def _make_edge_clip(self):
+        """Read a sample with the chosen Edge voice and use it as the Voxtral voice clip."""
+        voice = self.edge_clip_voice_combo.currentData()
+        if not voice or self._clip_thread:
+            return
+        pitch = self.edge_clip_pitch_spin.value()
+        rate = self.edge_clip_rate_spin.value()
+        path = os.path.join(
+            ensure_dir(os.path.join(project_root(), "tts_clips")), f"{voice}_{pitch:+d}Hz_{rate:+d}pct.mp3"
+        )
+        self._clip_worker = _EdgeClipWorker(tr("settings.ai.tts_clip_text"), voice, pitch, rate, path)
+        self._clip_thread = QThread()
+        self._clip_worker.moveToThread(self._clip_thread)
+        self._clip_thread.started.connect(self._clip_worker.run)
+        self._clip_worker.finished.connect(self._on_edge_clip_done)
+        self._clip_worker.error.connect(self._on_edge_clip_error)
+        self.btn_edge_clip.setEnabled(False)
+        self.tts_preview_status.setText(tr("settings.ai.tts_clip_making"))
+        self.tts_preview_status.setStyleSheet("color: #8899aa; font-size: 11px;")
+        self._clip_thread.start()
+
+    def _end_edge_clip(self):
+        """Release the clip worker thread."""
+        if self._clip_thread:
+            self._clip_thread.quit()
+            self._clip_thread.wait()
+        self._clip_thread = None
+        self._clip_worker = None
+        self.btn_edge_clip.setEnabled(self.tts_provider_combo.currentData() == TTS_PROVIDER_MISTRAL)
+
+    def _on_edge_clip_done(self, path: str, duration: float):
+        """Put the new clip in the clip field."""
+        self._end_edge_clip()
+        self.tts_clip_edit.setText(path)
+        self.tts_preview_status.setText(tr("settings.ai.tts_clip_made", seconds=round(duration)))
+        self.tts_preview_status.setStyleSheet("color: #7ec83a; font-size: 11px;")
+
+    def _on_edge_clip_error(self, message: str):
+        """Show why the clip could not be made."""
+        self._end_edge_clip()
+        self.tts_preview_status.setText(tr("settings.ai.tts_clip_failed", error=message))
+        self.tts_preview_status.setStyleSheet("color: #ff6b6b; font-size: 11px;")
+
+    def _selected_tts_voice(self) -> str:
+        """Return the Voxtral voice ID picked in the voice combo.
+
+        Returns:
+            The voice ID.
+        """
+        return self.tts_voice_combo.currentData() or ""
+
+    def _tts_expressiveness(self) -> float:
+        """Return the expressiveness picked, 0 for Mistral's default."""
+        value = self.tts_expr_spin.value()
+        return 0.0 if value < 1 else value
+
+    def _toggle_tts_preview(self):
+        """Read a sample sentence with the voice settings shown, or stop that reading."""
+        if self._preview:
+            self._stop_tts_preview()
+            return
+        preview_config = {
+            "tts_provider": self.tts_provider_combo.currentData(),
+            "tts_voice": self._selected_tts_voice(),
+            "tts_voice_clip": self.tts_clip_edit.text().strip(),
+            "tts_expressiveness": self._tts_expressiveness(),
+            "api_key": self.api_key_edit.text().strip(),
+            "language": self.language_combo.currentData(),
+            "tts_phoneme_hints": parse_hints_text(self.tts_hints_edit.toPlainText())[0],
+        }
+        thread, engine = create_tts_thread()
+        engine.set_config_getter(lambda: preview_config)
+        engine.error.connect(self._on_tts_preview_error)
+        engine.finished.connect(lambda e=engine: self._on_tts_preview_finished(e))
+        self._preview = (thread, engine)
+        self.tts_preview_status.setText(tr("settings.ai.tts_preview_loading"))
+        self.tts_preview_status.setStyleSheet("color: #8899aa; font-size: 11px;")
+        self.btn_tts_preview.setText(tr("settings.ai.tts_btn_stop"))
+        thread.start()
+        engine.speak_requested.emit(tr("settings.ai.tts_preview_text"))
+
+    def _stop_tts_preview(self):
+        """Stop the voice preview without blocking on a request in flight."""
+        if not self._preview:
+            return
+        thread, engine = self._preview
+        self._preview = None
+        engine.stop()
+        thread.quit()
+        # The thread ends once its current request returns: keep it alive until then
+        self._old_previews.append((thread, engine))
+        thread.finished.connect(lambda t=thread: self._forget_preview(t))
+        self.btn_tts_preview.setText(tr("settings.ai.tts_btn_preview"))
+        self.tts_preview_status.setText("")
+
+    def _forget_preview(self, thread):
+        """Drop a finished preview thread."""
+        self._old_previews = [p for p in self._old_previews if p[0] is not thread]
+
+    def _on_tts_preview_finished(self, engine):
+        """Reset the preview button when the sample has been read."""
+        if self._preview and self._preview[1] is engine:
+            status = self.tts_preview_status.text()
+            self._stop_tts_preview()
+            # Keep a fallback/error message visible after the reading
+            if status != tr("settings.ai.tts_preview_loading"):
+                self.tts_preview_status.setText(status)
+
+    def _on_tts_preview_error(self, message: str):
+        """Show why the preview could not use the chosen voice."""
+        self.tts_preview_status.setText(message)
+        self.tts_preview_status.setStyleSheet("color: #ff6b6b; font-size: 11px;")
+
+    def done(self, r):  # pylint: disable=invalid-name
+        """Stop the voice preview when the dialog closes."""
+        self._stop_tts_preview()
+        for thread in (self._clip_thread, self._hints_thread):
+            if thread:
+                thread.quit()
+                thread.wait(5000)
+        for thread, _engine in self._old_previews:
+            thread.wait(2000)
+        super().done(r)
+
+    def _browse_tts_clip(self):
+        """Pick an audio clip whose voice Voxtral should imitate."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("settings.ai.tts_clip_dialog"), "", tr("settings.ai.tts_clip_filter")
+        )
+        if path:
+            self.tts_clip_edit.setText(path)
+
     def _test_api(self):
         """Test the Mistral API connection."""
         key = self.api_key_edit.text().strip()
@@ -684,6 +1097,49 @@ class _FolderWorker(QObject):
             folder_id = mgr.get_or_create_campaign_folder(self._campaign_name)
             self.finished.emit(folder_id)
         except Exception as e:
+            self.error.emit(str(e))
+
+
+class _HintsWorker(QObject):
+    """Ask the summary AI for pronunciation hints in a background thread."""
+
+    finished = Signal(dict)  # word -> phonemes
+    error = Signal(str)
+
+    def __init__(self, config: dict, text: str, language: str, known: dict):
+        super().__init__()
+        self._config = config
+        self._text = text
+        self._language = language
+        self._known = known
+
+    def run(self):
+        """Query the backend and keep the valid suggestions."""
+        try:
+            from .summarizer import build_backend
+
+            backend = build_backend(self._config)
+            self.finished.emit(suggest_hints(backend, self._text, self._language, self._known))
+        except Exception as e:  # pylint: disable=broad-except
+            self.error.emit(str(e))
+
+
+class _EdgeClipWorker(QObject):
+    """Make a Voxtral voice clip from an Edge voice in a background thread."""
+
+    finished = Signal(str, float)  # path, duration in seconds
+    error = Signal(str)
+
+    def __init__(self, text: str, voice: str, pitch_hz: int, rate_pct: int, path: str):
+        super().__init__()
+        self._args = (text, voice, pitch_hz, rate_pct, path)
+
+    def run(self):
+        """Generate the clip."""
+        try:
+            duration = make_edge_clip(*self._args)
+            self.finished.emit(self._args[4], duration)
+        except Exception as e:  # pylint: disable=broad-except
             self.error.emit(str(e))
 
 

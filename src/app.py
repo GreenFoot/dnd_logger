@@ -341,6 +341,27 @@ class CampaignCreationDialog(QDialog):
             super().closeEvent(event)
 
 
+def _combo_arrow_qss() -> str:
+    """Return QSS rules that draw a down arrow on every combo box and grey out disabled fields.
+
+    The themes restyle ``QComboBox::drop-down``, which hides Qt's native arrow. QSS ``url()``
+    paths resolve against the working directory, so the image path is made absolute here.
+
+    Returns:
+        The QSS rules, or an empty string if the arrow image is missing.
+    """
+    arrow = resource_path("assets/images/combo_arrow.svg")
+    if not os.path.exists(arrow):
+        return ""
+    arrow = arrow.replace("\\", "/")
+    return (
+        f'\nQComboBox::down-arrow {{ image: url("{arrow}"); width: 12px; height: 8px; }}\n'
+        # The themes don't grey out disabled fields, so they look usable when they aren't
+        "QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled"
+        " { color: rgba(128, 128, 128, 170); }\n"
+    )
+
+
 class DndLoggerApp(QMainWindow):
     """Main application window with split layout."""
 
@@ -752,7 +773,7 @@ class DndLoggerApp(QMainWindow):
             qss_path = resource_path(f"assets/styles/{qss_file}")
             if os.path.exists(qss_path):
                 with open(qss_path, "r", encoding="utf-8") as f:
-                    self.setStyleSheet(f.read())
+                    self.setStyleSheet(f.read() + _combo_arrow_qss())
                 self._current_theme_id = theme_id
                 set_title_bar_color(themes[theme_id].get("palette", {}).get("bg_main", "#0a0f14"))
                 return
@@ -761,7 +782,7 @@ class DndLoggerApp(QMainWindow):
         qss_path = resource_path("assets/styles/icewind_dale.qss")
         if os.path.exists(qss_path):
             with open(qss_path, "r", encoding="utf-8") as f:
-                self.setStyleSheet(f.read())
+                self.setStyleSheet(f.read() + _combo_arrow_qss())
         self._current_theme_id = theme_id or "icewind_dale"
         set_title_bar_color(themes.get("_fallback", {}).get("palette", {}).get("bg_main", "#0a0f14"))
 
@@ -869,6 +890,7 @@ class DndLoggerApp(QMainWindow):
     def _init_tts(self):
         """Initialize a shared TTS engine for all widgets."""
         self._tts_thread, self._tts_engine = create_tts_thread()
+        self._tts_engine.set_config_getter(lambda: self._config)
         self._tts_engine.error.connect(self._on_tts_error)
         self._tts_thread.start()
         self._tts_overlay = None  # created after UI is built

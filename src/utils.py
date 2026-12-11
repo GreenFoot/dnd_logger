@@ -17,6 +17,7 @@ SHARED_CONFIG_KEYS = {
     "summary_model",
     "chunk_duration_minutes",
     "diarize",
+    "tts_phoneme_hints",
     "prompt_summary_system",
     "prompt_condense",
     "prompt_quest_extraction",
@@ -36,6 +37,14 @@ _DEFAULT_CONFIG = {
     # the Claude CLI is a per-machine install, other players may not have it.
     "summary_provider": "mistral",
     "claude_model": "",
+    # Read-aloud backend: "edge" (free) or "mistral" (Voxtral, billed). Personal, like the
+    # voice and its clip path, which only exist on this machine.
+    "tts_provider": "edge",
+    "tts_voice": "",
+    "tts_voice_clip": "",
+    "tts_expressiveness": 3.0,
+    # Word -> Voxtral phonemes, per campaign (shared, so every player hears the same names)
+    "tts_phoneme_hints": {},
     "language": "en",
     "diarize": False,
     "last_browser_url": "https://www.dndbeyond.com",

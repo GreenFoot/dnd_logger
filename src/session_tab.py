@@ -567,6 +567,8 @@ class SessionTab(QWidget):
         self._recorder.duration_update.connect(self._on_duration_update)
         self._recorder.error_occurred.connect(self._on_error)
         self._recorder.silence_detected.connect(self._on_silence_detected)
+        self._recorder.device_lost.connect(self._on_device_lost)
+        self._recorder.device_switched.connect(self._on_device_switched)
 
     def _on_tts_finished(self):
         """Re-enable the TTS button (bound method so it runs on the main thread)."""
@@ -941,6 +943,17 @@ class SessionTab(QWidget):
         except OSError as e:
             self._on_error(tr("session.error.save_failed", error=e))
 
+    def _on_device_lost(self):
+        """Tell the user the mic is gone; the recorder keeps the file open and retries."""
+        self.vu_meter.setValue(0)
+        self.status_label.setText(tr("session.status.mic_lost"))
+        self.status_label.setStyleSheet("color: #e8a824;")
+
+    def _on_device_switched(self, name: str):
+        """Recording goes on from ``name`` after the mic was lost or was missing."""
+        self.status_label.setText(tr("session.status.mic_switched", name=name))
+        self.status_label.setStyleSheet("color: #ff6b6b;")
+
     def _on_level_update(self, level: float):
         self.vu_meter.setValue(int(level * 100))
 
@@ -1130,7 +1143,7 @@ class SessionTab(QWidget):
             # Recording stopped while we were transcribing — now do the final flush
             self._stop_after_current = False
             self._do_final_live_transcription()
-        else:
+        elif not self._recorder.is_device_lost:  # keep the lost-mic warning visible
             count = len(self._live_transcript_parts)
             s = "s" if count > 1 else ""
             self.status_label.setText(tr("session.status.segments_transcribed", count=count, s=s))

@@ -190,6 +190,8 @@ STRINGS: dict[str, str] = {
     "session.status.ready": "Listo para grabar",
     "session.status.recording": "Grabando...",
     "session.status.paused": "Grabación en pausa",
+    "session.status.mic_lost": "¡Micrófono desconectado! Esperando una entrada, la grabación se conserva…",
+    "session.status.mic_switched": "Grabando desde: {name}",
     "session.status.stopped": "Grabación detenida",
     "session.status.finalizing": "Finalizando transcripción...",
     "session.status.ready_rerecord": "Listo para regrabar",

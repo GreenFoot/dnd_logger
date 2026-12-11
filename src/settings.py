@@ -371,6 +371,10 @@ class SettingsDialog(QDialog):
         self._config["summary_provider"] = self.provider_combo.currentData()
         self._config["claude_model"] = self.claude_model_combo.currentData() or ""
         self._config["audio_device"] = self.device_combo.currentData()
+        # Indices shift when devices come and go: the recorder finds the input by name.
+        self._config["audio_device_name"] = (
+            self.device_combo.currentText() if self.device_combo.currentData() is not None else None
+        )
         self._config["sample_rate"] = self.sample_rate_spin.value()
         self._config["chunk_duration_minutes"] = self.chunk_spin.value()
         self._config["auto_update_check"] = self.auto_update_check.isChecked()
@@ -781,6 +785,7 @@ class FirstRunWizard(QDialog):
             self._config["api_key"] = key
         dev = self.device_combo.currentData()
         self._config["audio_device"] = dev
+        self._config["audio_device_name"] = self.device_combo.currentText() if dev is not None else None
 
         save_config(self._config)
         self.accept()

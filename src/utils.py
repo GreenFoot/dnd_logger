@@ -26,6 +26,7 @@ SHARED_CONFIG_KEYS = {
 _DEFAULT_CONFIG = {
     "api_key": "",
     "audio_device": None,
+    "audio_device_name": None,
     "sample_rate": 16000,
     "channels": 1,
     "chunk_duration_minutes": 60,

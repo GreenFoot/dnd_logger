@@ -7,8 +7,8 @@ Available in 7 languages (English, French, German, Spanish, Italian, Dutch, Port
 ## Features
 
 - **Audio recording** of game sessions with pause/resume (WAV, converted to FLAC for transcription)
-- **AI transcription** via Mistral Voxtral with D&D-specific context bias and speaker diarization
-- **Voice profiles** -- players record their voice once (or are named from a past recording), and transcripts show `[Marc]: ...` instead of `[speaker_1]: ...`
+- **AI transcription** via Mistral Voxtral with D&D-specific context bias
+- **Speaker names (experimental)** -- players are named from a past recording (or record their voice once), and transcripts show `[Marc]: ...` in front of what they say, recognized locally by a voiceprint model
 - **AI summarization** in epic fantasy style, with context chaining for long sessions
 - **AI quest extraction** from session summaries with inline diff preview for review
 - **Embedded D&D Beyond browser** with persistent login (cookies saved across sessions)
@@ -34,7 +34,8 @@ dnd_logger/
 │   ├── app.py                 # QMainWindow -- splitter layout, menus, sync engine init
 │   ├── audio_recorder.py      # sounddevice InputStream -> queue -> writer thread -> WAV
 │   ├── transcriber.py         # Audio chunking (FLAC) + Mistral Voxtral API pipeline
-│   ├── voice_profiles.py      # Per-campaign voice clips, calibration track, speaker id -> name mapping
+│   ├── voice_profiles.py      # Per-campaign voice clips (storage, audio helpers)
+│   ├── voiceprint.py          # Local voiceprint model: names transcript lines, groups voices
 │   ├── voice_dialogs.py       # Voice calibration and "identify speakers" dialogs
 │   ├── summarizer.py          # Mistral chat summarization (epic fantasy style)
 │   ├── session_tab.py         # Record -> transcribe -> summarize UI tab
@@ -141,6 +142,7 @@ dnd_logger/
 ├── config.json              # Personal settings (API key, audio, campaign config)
 ├── drive_token.json         # Google OAuth2 refresh token (gitignored)
 ├── dnd_logger.log           # Application log (rotating, 2 MB max, 3 backups)
+├── models/                  # Voiceprint model, downloaded on first use (~26 MB)
 ├── campaigns/
 │   ├── <campaign_name>/
 │   │   ├── quest_log.html       # Quest log content (auto-saved, synced via Drive)
@@ -153,7 +155,8 @@ dnd_logger/
 │   │           ├── recording.wav       # Raw audio recording
 │   │           ├── full_audio.flac     # FLAC conversion
 │   │           ├── chunk_NNN.flac      # FLAC chunks (only if audio > 2.5h)
-│   │           └── transcript.txt      # Transcription output
+│   │           ├── transcript.txt      # Transcription output
+│   │           └── transcript_segments.json # Each line's text, speaker and time in the recording (for renaming speakers)
 │   └── _trash/                  # Deleted campaigns (restorable)
 └── browser_data/                # QWebEngine profile (cookies, cache, local storage)
 ```
@@ -264,13 +267,19 @@ The release workflow builds the `.dmg` on a macOS runner alongside the Windows i
 5. **Summarization:** The transcript is sent to Mistral chat for summarization in epic fantasy style (language matches the app setting). Transcripts exceeding 28k characters use two-stage summarization with context chaining
 6. **Quest extraction:** Quests mentioned in the summary can be extracted and added to the quest log
 
-### Speaker names (voice profiles)
+### Speaker names (experimental)
 
-Mistral diarization only returns anonymous ids (`speaker_1`, `speaker_2`...), numbered by order of first appearance and reset for every uploaded chunk. When speaker labels are on (Settings > Advanced) and the campaign has voice profiles, a short calibration track -- about 6 seconds of each player's clip, separated by silence -- is prepended to every chunk, both live and batch. The ids the API assigns to the calibration part are matched to the players who recorded it, the calibration segments are removed, and the remaining ids are replaced with names. Since the calibration always comes first, names stay consistent across chunks. An id that overlaps two players (similar voices) is left as `speaker_N` rather than risk a wrong name.
+With speaker names on (Settings > Advanced) and voice profiles saved for the campaign, Mistral is asked only for the text and the timing of each line. Each line of at least one second is then compared, on this computer, with the players' saved clips using a voiceprint model (WeSpeaker ResNet34, run with `sherpa-onnx`; downloaded once to `models/`, checksum-verified). A line gets a player's name only when that player clearly matches best; shorter or unclear lines show `[?]` rather than risk a wrong name. This works the same for live and batch transcription, chunk by chunk. Without saved voices, lines have no speaker label; run **Identify speakers** then **Rename speakers** after the session to add names.
+
+Mistral's own speaker separation (diarization) is never used: on a single room microphone it often merges similar voices, its ids restart with every request, and it lowers the transcription quality.
 
 Profiles are created from the Session tab's overflow menu:
-- **Voice calibration...** -- each player reads a short text into the session microphone.
-- **Identify speakers...** -- diarizes the first 30 minutes of the current recording, lets you listen to each voice and name it, saves clips cut from the recording itself, then offers to re-transcribe with names.
+- **Identify speakers...** (recommended) -- transcribes the first 60 minutes of the current recording, groups its lines by voice, and suggests a name for each group from the saved voices. Name each group after listening to it; a player who did not get a group of their own can be found in the searchable list of lines (search for a spell or a character name) and assigned line by line. Clips are cut from the recording itself, so they match the table's microphone and room. It then offers to rename the session's speakers.
+- **Voice calibration...** -- each player reads a short text into the session microphone. Read-aloud clips tend to match less well than voices taken from a session.
+
+- **Rename speakers...** -- names the lines of the current session's transcript again from the saved voices, on this computer, without transcribing again (about 40 seconds for a 2.5-hour session). Every transcription, live or batch, stores each line's text and its time in the recording in `transcript_segments.json`, which is what makes this possible. Renaming uses the whole session: lines that clearly match a saved clip give each player's voice as heard at this table, and that voice is then used to name more lines, down to 0.8 seconds. Transcripts made before this version have no line timing and must be transcribed again once.
+
+Names are given during live transcription from the voices saved before the session; running **Rename speakers** at the end usually names more lines.
 
 Clips stay on the local machine: they depend on the microphone and room, and they are recordings of other people's voices.
 
@@ -298,7 +307,7 @@ Settings are split across two files:
 | `transcription_model` | `"voxtral-mini-transcribe-3"` | Mistral transcription model |
 | `summary_model` | `"mistral-large-latest"` | Mistral summarization model |
 | `language` | `"en"` | UI and AI prompt language (en/fr/de/es/it/nl/pt) |
-| `diarize` | `false` | Enable speaker diarization (names are used when the campaign has voice profiles) |
+| `diarize` | `false` | Speaker names: name transcript lines from the campaign's voice profiles (no labels when there are none) |
 | `context_bias` | *(D&D terms)* | Terms to bias transcription toward |
 
 > On first run, shared keys are automatically migrated from `config.json` to `shared_config.json`. If `shared_config.json` is missing, all settings are read from `config.json` as a fallback.

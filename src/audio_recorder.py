@@ -60,6 +60,7 @@ class AudioRecorder(QObject):
         # Pending audio buffer for live transcription
         self._pending_audio = []
         self._pending_samples = 0
+        self._taken_samples = 0  # samples already handed to live transcription
         self._pending_lock = threading.Lock()
 
         self._sf = None
@@ -111,6 +112,7 @@ class AudioRecorder(QObject):
             with self._pending_lock:
                 self._pending_audio.clear()
                 self._pending_samples = 0
+                self._taken_samples = 0
 
             # Start writer thread
             self._writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
@@ -213,20 +215,24 @@ class AudioRecorder(QObject):
         so encoding it here would block the UI for longer the slower the API gets.
 
         Returns:
-            A ``(blocks, samplerate, flac_path)`` triple to hand to a worker, or
-            None when no audio is pending.
+            A ``(blocks, samplerate, flac_path, offset, recording)`` tuple to hand to a
+            worker, or None when no audio is pending. ``offset`` is where the blocks
+            start in the recording, in seconds, and ``recording`` its file name.
         """
+        sr = self._config.get("sample_rate", 16000)
         with self._pending_lock:
             if not self._pending_audio:
                 return None
             blocks = self._pending_audio
+            offset = self._taken_samples / sr
+            self._taken_samples += self._pending_samples
             self._pending_audio = []
             self._pending_samples = 0
 
-        sr = self._config.get("sample_rate", 16000)
         session_dir = os.path.dirname(self._wav_path)
         ts = datetime.now().strftime("%H%M%S_%f")
-        return blocks, sr, os.path.join(session_dir, f"live_chunk_{ts}.flac")
+        flac_path = os.path.join(session_dir, f"live_chunk_{ts}.flac")
+        return blocks, sr, flac_path, offset, os.path.basename(self._wav_path)
 
     def _audio_callback(self, indata, frames, time_info, status):
         """Called by PortAudio in its own thread — just enqueue data."""

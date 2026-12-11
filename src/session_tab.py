@@ -51,7 +51,10 @@ from .summarizer import start_summarization
 from .transcriber import (
     ANALYSIS_MAX_MINUTES,
     is_transcript_file,
+    load_segments,
+    save_segments,
     start_live_transcription,
+    start_rename_speakers,
     start_speaker_analysis,
     start_transcription,
 )
@@ -324,6 +327,8 @@ class SessionTab(QWidget):
         self._quest_worker = None
         self._analysis_thread = None
         self._analysis_worker = None
+        self._rename_thread = None
+        self._rename_worker = None
         # (thread, worker) pairs kept alive until QThread.finished fires
         self._active_threads = []
         self._current_wav_path = None
@@ -349,6 +354,7 @@ class SessionTab(QWidget):
         # Live transcription state
         self._live_transcript_parts = []  # segment texts only (for counting)
         self._live_ordered_parts = []  # segments + bookmark markers in chronological order
+        self._live_items = []  # stored transcript items (lines with timing, bookmarks), for renaming later
         self._last_live_transcription = 0.0
         self._live_tx_thread = None
         self._live_tx_worker = None
@@ -502,6 +508,7 @@ class SessionTab(QWidget):
         self._more_menu.addSeparator()
         self._act_calibrate = self._more_menu.addAction(tr("voices.menu.calibrate"))
         self._act_identify = self._more_menu.addAction(tr("voices.menu.identify"))
+        self._act_rename = self._more_menu.addAction(tr("voices.menu.rename"))
         self._more_menu.addSeparator()
         self._act_copy = self._more_menu.addAction(tr("session.menu.copy_summary"))
         self._act_copy.setEnabled(False)
@@ -549,6 +556,7 @@ class SessionTab(QWidget):
         self._act_resummarize.triggered.connect(self._show_resummarize_dialog)
         self._act_calibrate.triggered.connect(self._show_voice_calibration)
         self._act_identify.triggered.connect(self._start_speaker_identification)
+        self._act_rename.triggered.connect(self._start_rename_speakers)
         self._act_copy.triggered.connect(self._copy_summary)
 
         self._recorder.recording_started.connect(self._on_recording_started)
@@ -636,6 +644,7 @@ class SessionTab(QWidget):
         # Reset live transcription state
         self._live_transcript_parts = []
         self._live_ordered_parts = []
+        self._live_items = []
         self._last_live_transcription = 0.0
         self._live_tx_pending = False
         self._stop_after_current = False
@@ -967,6 +976,7 @@ class SessionTab(QWidget):
         # Write bookmark marker directly into the live transcript stream
         marker = f"[Bookmark: {label}]"
         self._live_ordered_parts.append(marker)
+        self._live_items.append({"raw": marker})
         self.transcript_display.append(marker)
 
         self._save_bookmarks()
@@ -1075,6 +1085,7 @@ class SessionTab(QWidget):
         self._is_final_live_chunk = False
 
         self._live_tx_thread, self._live_tx_worker = start_live_transcription(pending, self._config)
+        self._live_tx_worker.items_ready.connect(self._on_live_items)
         self._live_tx_worker.completed.connect(self._on_live_tx_done)
         self._live_tx_worker.error.connect(self._on_live_tx_error)
         self._track_thread(self._live_tx_thread, self._live_tx_worker)
@@ -1092,12 +1103,17 @@ class SessionTab(QWidget):
             self._live_tx_pending = True
 
             self._live_tx_thread, self._live_tx_worker = start_live_transcription(remaining, self._config)
+            self._live_tx_worker.items_ready.connect(self._on_live_items)
             self._live_tx_worker.completed.connect(self._on_live_tx_done)
             self._live_tx_worker.error.connect(self._on_live_tx_error)
             self._track_thread(self._live_tx_thread, self._live_tx_worker)
             self._live_tx_thread.start()
         else:
             self._finalize_live_transcription()
+
+    def _on_live_items(self, items: list):
+        """Keep a live chunk's lines and their timing, so names can be redone after the session."""
+        self._live_items.extend(items)
 
     def _on_live_tx_done(self, text: str):
         """Handle a completed live transcription chunk."""
@@ -1145,6 +1161,8 @@ class SessionTab(QWidget):
             transcript_path = os.path.join(session_dir, "transcript.txt")
             with open(transcript_path, "w", encoding="utf-8") as f:
                 f.write(full_text)
+            if any("start" in item for item in self._live_items):
+                save_segments(session_dir, self._live_items, bookmarks_inline=True)
 
         self._act_save_audio.setEnabled(True)
         self._update_action_button()
@@ -1494,8 +1512,67 @@ class SessionTab(QWidget):
         if not self._config.get("diarize", False):
             themed_dialogs.information(self, tr("voices.identify.title"), tr("voices.identify.diarize_off"))
             return
-        if themed_dialogs.question(self, tr("voices.identify.title"), tr("voices.identify.retranscribe")):
+        session_dir = self._session_dir()
+        if session_dir and load_segments(session_dir) is not None:
+            if themed_dialogs.question(self, tr("voices.identify.title"), tr("voices.identify.rename_now")):
+                self._start_rename_speakers()
+        elif themed_dialogs.question(self, tr("voices.identify.title"), tr("voices.identify.retranscribe")):
             self._start_transcription()
+
+    def _session_dir(self) -> str | None:
+        """Return the current session's folder, or None when there is no session audio."""
+        audio_path = self._session_audio_path()
+        return os.path.dirname(audio_path) if audio_path else None
+
+    def _start_rename_speakers(self):
+        """Name the lines of the session's transcript again from the saved voices (no Mistral call)."""
+        if self._recorder.is_recording:
+            self.status_label.setText(tr("voices.busy_recording"))
+            self.status_label.setStyleSheet("color: #ff6b6b;")
+            return
+        if self._rename_thread is not None:
+            return  # already renaming
+        session_dir = self._session_dir()
+        if not session_dir:
+            self.status_label.setText(tr("voices.identify.no_audio"))
+            self.status_label.setStyleSheet("color: #ff6b6b;")
+            return
+        if load_segments(session_dir) is None:
+            if themed_dialogs.question(self, tr("voices.rename.title"), tr("voices.rename.no_segments_retranscribe")):
+                self._start_transcription()
+            return
+
+        self._act_rename.setEnabled(False)
+        self.status_label.setText(tr("voices.rename.running", done=0, total="…"))
+        self.status_label.setStyleSheet("color: #d4af37;")
+        self._rename_thread, self._rename_worker = start_rename_speakers(session_dir, self._config)
+        self._rename_worker.progress.connect(self._on_rename_progress)
+        self._rename_worker.completed.connect(self._on_rename_done)
+        self._rename_worker.error.connect(self._on_rename_error)
+        self._track_thread(self._rename_thread, self._rename_worker)
+        self._rename_thread.start()
+
+    def _end_rename(self):
+        self._rename_thread = None
+        self._rename_worker = None
+        self._act_rename.setEnabled(True)
+
+    def _on_rename_progress(self, done: int, total: int):
+        self.status_label.setText(tr("voices.rename.running", done=done, total=total))
+
+    def _on_rename_error(self, msg: str):
+        self._end_rename()
+        self.status_label.setText(msg)
+        self.status_label.setStyleSheet("color: #ff6b6b;")
+
+    def _on_rename_done(self, text: str):
+        """Show the renamed transcript."""
+        self._end_rename()
+        self._current_transcript = text
+        self.transcript_display.setPlainText(text)
+        self._update_action_button()
+        self.status_label.setText(tr("voices.rename.done"))
+        self.status_label.setStyleSheet("color: #7ec83a;")
 
     def _on_error(self, msg: str):
         self.status_label.setText(msg)
@@ -1549,6 +1626,9 @@ class SessionTab(QWidget):
         if self._analysis_thread and self._analysis_thread.isRunning():
             self._analysis_thread.quit()
             self._analysis_thread.wait(2000)
+        if self._rename_thread and self._rename_thread.isRunning():
+            self._rename_thread.quit()
+            self._rename_thread.wait(2000)
 
     def _cleanup_flac_files(self):
         """Remove temporary FLAC files from the current session directory."""
@@ -1608,6 +1688,7 @@ class SessionTab(QWidget):
         self._act_resummarize.setText(tr("session.menu.resummarize_past"))
         self._act_calibrate.setText(tr("voices.menu.calibrate"))
         self._act_identify.setText(tr("voices.menu.identify"))
+        self._act_rename.setText(tr("voices.menu.rename"))
         self._act_copy.setText(tr("session.menu.copy_summary"))
 
     def update_config(self, config: dict):

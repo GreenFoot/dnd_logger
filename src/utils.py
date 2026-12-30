@@ -24,6 +24,12 @@ SHARED_CONFIG_KEYS = {
     "prompt_campaign_assistant",
 }
 
+DEFAULT_TRANSCRIPTION_MODEL = "voxtral-mini-transcribe-3-1"
+
+# Former defaults. Configs are saved with every key, so these are old defaults rather than
+# a choice (Settings has no field for the model) and are upgraded on load.
+_OLD_TRANSCRIPTION_MODELS = {"voxtral-mini-latest", "voxtral-mini-transcribe-3"}
+
 _DEFAULT_CONFIG = {
     "api_key": "",
     "audio_device": None,
@@ -31,7 +37,7 @@ _DEFAULT_CONFIG = {
     "sample_rate": 16000,
     "channels": 1,
     "chunk_duration_minutes": 60,
-    "transcription_model": "voxtral-mini-transcribe-3",
+    "transcription_model": DEFAULT_TRANSCRIPTION_MODEL,
     "summary_model": "mistral-large-latest",
     # Summarization backend: "mistral" or "claude_cli". Personal (not shared):
     # the Claude CLI is a per-machine install, other players may not have it.
@@ -230,6 +236,8 @@ def load_config() -> dict:
     for k in SHARED_CONFIG_KEYS:
         if k in shared:
             cfg[k] = shared[k]
+    if cfg.get("transcription_model") in _OLD_TRANSCRIPTION_MODELS:
+        cfg["transcription_model"] = DEFAULT_TRANSCRIPTION_MODEL
 
     # Initialize i18n from config language
     from . import i18n

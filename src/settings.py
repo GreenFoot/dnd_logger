@@ -50,6 +50,7 @@ from .summarizer import (
 )
 from .tts_engine import (
     DEFAULT_EXPRESSIVENESS,
+    MAX_EXPRESSIVENESS,
     TTS_PROVIDER_EDGE,
     TTS_PROVIDER_MISTRAL,
     create_tts_thread,
@@ -235,7 +236,7 @@ class SettingsDialog(QDialog):
 
         # Speaker guidance: higher stays closer to the voice from one paragraph to the next
         self.tts_expr_spin = QDoubleSpinBox()
-        self.tts_expr_spin.setRange(0.5, 5.0)
+        self.tts_expr_spin.setRange(0.5, MAX_EXPRESSIVENESS)
         self.tts_expr_spin.setSingleStep(0.5)
         self.tts_expr_spin.setDecimals(1)
         self.tts_expr_spin.setSpecialValueText(tr("settings.ai.tts_expr_auto"))

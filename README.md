@@ -304,7 +304,7 @@ Settings are split across two files:
 | Key | Default | Description |
 |-----|---------|-------------|
 | `chunk_duration_minutes` | `60` | Max chunk duration before splitting |
-| `transcription_model` | `"voxtral-mini-transcribe-3"` | Mistral transcription model |
+| `transcription_model` | `"voxtral-mini-transcribe-3-1"` | Mistral transcription model |
 | `summary_model` | `"mistral-large-latest"` | Mistral summarization model |
 | `language` | `"en"` | UI and AI prompt language (en/fr/de/es/it/nl/pt) |
 | `diarize` | `false` | Speaker names: name transcript lines from the campaign's voice profiles (no labels when there are none) |

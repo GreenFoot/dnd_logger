@@ -40,7 +40,8 @@ TTS_PROVIDER_MISTRAL = "mistral"
 MISTRAL_TTS_URL = "https://api.mistral.ai/v1/audio/speech"
 # Voxtral speaker guidance: at 3 the voice drifts less between requests than with Mistral's default
 DEFAULT_EXPRESSIVENESS = 3.0
-MISTRAL_TTS_MODEL = "voxtral-mini-tts-3-0"
+MAX_EXPRESSIVENESS = 4.0
+MISTRAL_TTS_MODEL = "voxtral-mini-tts-3-1"
 
 # Voxtral needs context for a natural tone: a lone short sentence sounds off, and pieces cut
 # across headings and paragraphs lose their intonation. It is sent one paragraph per request;
@@ -252,7 +253,7 @@ def mistral_speech(
         voice_id: Preset or saved voice ID; ignored when ``ref_audio`` is given.
         ref_audio: Base64 MP3/WAV clip to clone the voice from.
         phoneme_hints: Word -> phonemes for words of ``text`` to pronounce a set way.
-        expressiveness: Voxtral speaker guidance (1 or more), higher stays closer to the voice; 0 for the default.
+        expressiveness: Voxtral speaker guidance (1 to 4), higher stays closer to the voice; 0 for the default.
         timeout: Request timeout in seconds.
 
     Returns:
@@ -272,7 +273,7 @@ def mistral_speech(
     if phoneme_hints:
         body["phoneme_hints"] = phoneme_hints
     if expressiveness >= 1:
-        body["expressiveness"] = float(expressiveness)
+        body["expressiveness"] = min(float(expressiveness), MAX_EXPRESSIVENESS)
     resp = requests.post(
         MISTRAL_TTS_URL,
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},

@@ -12,6 +12,7 @@ from PySide6.QtCore import QObject, QThread, Signal
 
 from .i18n import tr
 from .mistral_compat import mistral_class
+from .utils import DEFAULT_TRANSCRIPTION_MODEL
 from .voice_profiles import load_audio_mono
 from .voiceprint import (
     GROUP_MIN_SECONDS,
@@ -138,7 +139,7 @@ def _request_transcription(client, upload_path: str, config: dict, retries: int 
         if entry and _BIAS_VALID.match(entry):
             context_bias.append(entry)
     language = config.get("language", "fr")
-    model = config.get("transcription_model", "voxtral-mini-transcribe-3")
+    model = config.get("transcription_model", DEFAULT_TRANSCRIPTION_MODEL)
 
     for attempt in range(retries):
         try:
